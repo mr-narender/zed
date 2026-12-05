@@ -14,10 +14,11 @@ pub use bench_metrics::{BenchMeasurement, CountingAllocator, MetricReport};
 use hdrhistogram::Histogram;
 
 use crate::{
-    AnyView, AnyWindowHandle, App, AppCell, AppContext, BackgroundExecutor, Bounds, Context, Empty,
-    Entity, EntityId, Focusable, ForegroundExecutor, Global, Platform, PlatformHeadlessRenderer,
-    PlatformTextSystem, Render, Reservation, Task, TestPlatform, ThreadedDispatcher, VisualContext,
-    Window, WindowBounds, WindowHandle, WindowOptions,
+    AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
+    Context, Empty, Entity, EntityId, Focusable, ForegroundExecutor, Global, Pixels, Platform,
+    PlatformHeadlessRenderer, PlatformTextSystem, Render, Reservation, Size, SvgRenderer, Task,
+    TestPlatform, ThreadedDispatcher, VisualContext, Window, WindowBounds, WindowHandle,
+    WindowOptions,
     app::GpuiBorrow,
     profiler::{
         self, FrameEvent, FrameTimingCollector,
@@ -591,6 +592,17 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         read(&app)
     }
 
+    /// Replaces the app's asset source, as [`crate::Application::with_assets`] does,
+    /// so benchmarks load assets such as SVG icons by path like production code.
+    ///
+    /// Call this during setup, before any window draws an asset.
+    pub fn set_asset_source(&mut self, asset_source: impl AssetSource) {
+        let asset_source: Arc<dyn AssetSource> = Arc::new(asset_source);
+        let mut app = self.app.borrow_mut();
+        app.svg_renderer = SvgRenderer::new(asset_source.clone());
+        app.asset_source = asset_source;
+    }
+
     /// Runs queued foreground tasks on this thread and waits for in flight
     /// background work to finish. Timers that aren't due yet are not waited
     /// for (see [`ThreadedDispatcher::run_until_idle`]). Scheduled frames are
@@ -803,7 +815,17 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     ) where
         V: 'static + Render,
     {
-        let bencher = self.take_bencher("bench_renderer");
+        let mut cx = self.clone();
+        self.bench_frames("bench_renderer", || {
+            cx.with_window(view.entity_id(), |window, cx| {
+                view.update(cx, |view, cx| update(view, window, cx));
+            })
+            .expect("cannot benchmark renderer for entity without a current window");
+        });
+    }
+
+    fn bench_frames(&mut self, method: &str, mut step: impl FnMut()) {
+        let bencher = self.take_bencher(method);
         let dispatcher = self.background_executor.dispatcher().clone();
         self.dispatch_pending_frames(|| true);
         let collector = TraceScope::start(self.foreground_journal_collector());
@@ -820,10 +842,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                         self.dispatch_pending_frames(|| true);
                     },
                 );
-            self.with_window(view.entity_id(), |window, cx| {
-                view.update(cx, |view, cx| update(view, window, cx));
-            })
-            .expect("cannot benchmark renderer for entity without a current window");
+            step();
             self.dispatch_pending_frames(|| true);
         };
         bencher.iter(&mut benchmark);
@@ -1012,7 +1031,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let window = {
             let mut app = self.app.borrow_mut();
             let window: AnyWindowHandle = app
-                .open_window(
+                .open_window_sync(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         ..Default::default()
@@ -1207,6 +1226,32 @@ impl<'a, 'measurement> BenchWindowContext<'a, 'measurement> {
             .update_window(self.window, |_, window, cx| update(window, cx))
             .expect("benchmark window was unexpectedly closed")
     }
+
+    /// Resizes the window's content area as the platform does when the user drags its
+    /// edge, through the window's resize callback. The next frame redraws at the new size.
+    ///
+    /// Must not be called from inside [`Self::update`]: the callback updates the window.
+    pub fn simulate_resize(&mut self, size: Size<Pixels>) {
+        let mut platform_window = {
+            let mut app = self.cx.app.borrow_mut();
+            app.windows
+                .get_mut(self.window.window_id())
+                .and_then(|window| window.as_deref_mut())
+                .expect("benchmark window was unexpectedly closed")
+                .platform_window
+                .as_test()
+                .expect("benchmark platform window")
+                .clone()
+        };
+        platform_window.simulate_resize(size);
+    }
+
+    /// Measures unpaced window-level updates and rendering, for operations such as
+    /// [`Self::simulate_resize`] that must run outside [`Self::update`].
+    pub fn bench_window(&mut self, mut update: impl FnMut(&mut Self)) {
+        let mut cx = self.cx.clone();
+        cx.bench_frames("bench_window", || update(self));
+    }
 }
 
 impl AppContext for BenchWindowContext<'_, '_> {
@@ -1352,13 +1397,9 @@ impl VisualContext for BenchWindowContext<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        rc::Rc,
-        sync::{
-            Arc,
-            atomic::{AtomicU64, Ordering},
-        },
-    };
+    #[cfg(feature = "test-support")]
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{rc::Rc, sync::Arc};
 
     use super::*;
     use crate::profiler::journal::install_test_foreground_journal;
@@ -1366,6 +1407,7 @@ mod tests {
     /// Runs `benchmark` under a wall-time primary with a fake counter as the
     /// secondary metric and returns the per-iteration values the report
     /// recorded for it.
+    #[cfg(feature = "test-support")]
     fn secondary_values_per_iteration(
         counter: Arc<AtomicU64>,
         benchmark: impl Fn(&mut BenchAppContext, &Arc<AtomicU64>),
@@ -1407,6 +1449,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(feature = "test-support")]
     #[test]
     fn secondary_metric_is_normalized_per_iteration_for_bench_iter() {
         let values = secondary_values_per_iteration(Arc::new(AtomicU64::new(0)), |cx, counter| {
@@ -1421,6 +1464,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "test-support")]
     #[test]
     fn secondary_metric_is_accumulated_across_per_iteration_batches() {
         let values = secondary_values_per_iteration(Arc::new(AtomicU64::new(0)), |cx, counter| {
