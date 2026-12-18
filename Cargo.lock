@@ -3275,6 +3275,7 @@ dependencies = [
  "collab_ui",
  "collections",
  "command_palette_hooks",
+ "context_server",
  "ctor",
  "dap",
  "dap_adapters",
@@ -16496,6 +16497,18 @@ dependencies = [
  "log",
  "nix 0.30.1",
  "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sandbox_linux_test"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "log",
+ "sandbox_linux",
  "serde",
  "serde_json",
  "tempfile",
