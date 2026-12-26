@@ -497,6 +497,8 @@ impl InlayHintSettings {
 /// The settings for edit predictions, such as [GitHub Copilot](https://github.com/features/copilot).
 #[derive(Clone, Debug, Default)]
 pub struct EditPredictionSettings {
+    /// Whether to show the edit prediction button in the status bar.
+    pub button: bool,
     /// The provider that supplies edit predictions.
     pub provider: settings::EditPredictionProvider,
     /// Disable edit predictions for files matching these glob patterns.
@@ -525,7 +527,7 @@ pub struct EditPredictionSettings {
     /// Configures how edit predictions are displayed in the buffer.
     pub mode: settings::EditPredictionsMode,
     /// Settings specific to GitHub Copilot.
-    pub copilot: CopilotSettings,
+    pub copilot: CopilotEditPredictionSettings,
     /// Settings specific to Codestral.
     pub codestral: CodestralSettings,
     /// Settings specific to Ollama.
@@ -534,8 +536,6 @@ pub struct EditPredictionSettings {
     pub open_ai_compatible_api: Option<OpenAiCompatibleEditPredictionSettings>,
     /// Settings specific to Zed's Edit Predictions provider.
     pub zed: ZedEditPredictionSettings,
-    /// Settings specific to the Mercury Edit Predictions provider.
-    pub mercury: MercuryEditPredictionSettings,
     /// Controls whether training data collection is enabled.
     ///
     /// `Default` means the value stored in the legacy KV store is used as a fallback,
@@ -570,8 +570,8 @@ impl EditPredictionSettings {
                 .as_ref()
                 .map_or_else(DelayMs::default, |settings| settings.prediction_debounce),
             settings::EditPredictionProvider::Zed => self.zed.prediction_debounce,
-            settings::EditPredictionProvider::Mercury => self.mercury.prediction_debounce,
-            settings::EditPredictionProvider::None => DelayMs::default(),
+            settings::EditPredictionProvider::None
+            | settings::EditPredictionProvider::RetiredMercury => DelayMs::default(),
         };
         Duration::from_millis(delay.0)
     }
@@ -579,7 +579,7 @@ impl EditPredictionSettings {
     /// Returns the configured debounce delay for the active prediction delegate.
     ///
     /// The Zed edit-prediction delegate handles multiple settings providers
-    /// (Zed, Mercury, Ollama, OpenAI-compatible), so it is identified by name
+    /// (Zed, Ollama, OpenAI-compatible), so it is identified by name
     /// and then uses the currently configured provider to resolve the delay.
     pub fn debounce_for_delegate(&self, delegate_name: &str) -> Duration {
         match delegate_name {
@@ -598,13 +598,11 @@ pub struct DisabledGlob {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct CopilotSettings {
+pub struct CopilotEditPredictionSettings {
     /// HTTP/HTTPS proxy to use for Copilot.
     pub proxy: Option<String>,
     /// Disable certificate verification for proxy (not recommended).
     pub proxy_no_verify: Option<bool>,
-    /// Enterprise URI for Copilot.
-    pub enterprise_uri: Option<String>,
     /// Whether the Copilot Next Edit Suggestions feature is enabled.
     pub enable_next_edit_suggestions: Option<bool>,
     /// Automatic prediction debounce delay.
@@ -614,24 +612,17 @@ pub struct CopilotSettings {
 #[derive(Clone, Debug, Default)]
 pub struct CodestralSettings {
     /// Model to use for completions.
-    pub model: Option<String>,
+    pub model: String,
     /// Maximum tokens to generate.
     pub max_tokens: Option<u32>,
     /// Custom API URL to use for Codestral.
-    pub api_url: Option<String>,
+    pub api_url: Option<SharedString>,
     /// Automatic prediction debounce delay.
     pub prediction_debounce: DelayMs,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct ZedEditPredictionSettings {
-    /// Automatic prediction debounce delay.
-    pub prediction_debounce: DelayMs,
-}
-
-/// Settings specific to the Mercury Edit Predictions provider.
-#[derive(Clone, Debug, Default)]
-pub struct MercuryEditPredictionSettings {
     /// Automatic prediction debounce delay.
     pub prediction_debounce: DelayMs,
 }
@@ -955,19 +946,18 @@ impl settings::Settings for AllLanguageSettings {
             .collect();
 
         let copilot = edit_predictions.copilot.unwrap();
-        let copilot_settings = CopilotSettings {
+        let copilot_settings = CopilotEditPredictionSettings {
             proxy: copilot.proxy,
             proxy_no_verify: copilot.proxy_no_verify,
-            enterprise_uri: copilot.enterprise_uri,
             enable_next_edit_suggestions: copilot.enable_next_edit_suggestions,
             prediction_debounce: copilot.prediction_debounce.unwrap(),
         };
 
         let codestral = edit_predictions.codestral.unwrap();
         let codestral_settings = CodestralSettings {
-            model: codestral.model,
+            model: codestral.model.unwrap_or_else(|| "codestral-latest".into()),
             max_tokens: codestral.max_tokens,
-            api_url: codestral.api_url,
+            api_url: codestral.api_url.map(Into::into),
             prediction_debounce: codestral.prediction_debounce.unwrap(),
         };
 
@@ -999,7 +989,6 @@ impl settings::Settings for AllLanguageSettings {
                 prediction_debounce: openai_compatible_settings.prediction_debounce.unwrap(),
             });
         let zed_settings = edit_predictions.zed.unwrap();
-        let mercury_settings = edit_predictions.mercury.unwrap();
 
         let mut file_types: FxHashMap<Arc<str>, (GlobSet, Vec<String>)> = FxHashMap::default();
 
@@ -1033,6 +1022,7 @@ impl settings::Settings for AllLanguageSettings {
 
         Self {
             edit_predictions: EditPredictionSettings {
+                button: edit_predictions.button.unwrap(),
                 provider: if let Some(provider) = edit_prediction_provider {
                     provider
                 } else {
@@ -1056,9 +1046,6 @@ impl settings::Settings for AllLanguageSettings {
                 zed: ZedEditPredictionSettings {
                     prediction_debounce: zed_settings.prediction_debounce.unwrap(),
                 },
-                mercury: MercuryEditPredictionSettings {
-                    prediction_debounce: mercury_settings.prediction_debounce.unwrap(),
-                },
                 allow_data_collection: edit_predictions.allow_data_collection.unwrap_or_default(),
             },
             defaults: default_language_settings,
@@ -1066,12 +1053,6 @@ impl settings::Settings for AllLanguageSettings {
             file_types,
         }
     }
-}
-
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
-pub struct JsxTagAutoCloseSettings {
-    /// Enables or disables auto-closing of JSX tags.
-    pub enabled: bool,
 }
 
 #[cfg(test)]
